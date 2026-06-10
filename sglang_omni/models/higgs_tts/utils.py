@@ -12,8 +12,10 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import numpy as np
 import torch
@@ -21,7 +23,6 @@ from huggingface_hub import snapshot_download
 
 from sglang_omni.models.higgs_tts.audio_codec import HiggsAudioCodec
 from sglang_omni.preprocessing.audio import AudioMediaIO
-from sglang_omni.preprocessing.base import _is_url
 from sglang_omni.preprocessing.resource_connector import global_http_connection
 
 # Codec-vocab specials (inside the [N*V] codebook space, NOT the text vocab).
@@ -30,6 +31,8 @@ EOC_ID = 1025
 
 # Shared between audio_encoder + vocoder; one codec load saves ~1 GB VRAM.
 _CODEC_CACHE: dict[tuple[str, str, str], HiggsAudioCodec] = {}
+
+_BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+=*$")
 
 
 def apply_delay_pattern(codes_TN: torch.Tensor) -> torch.Tensor:
@@ -113,36 +116,69 @@ def to_codes_TN(raw: Any, num_codebooks: int) -> torch.Tensor | None:
     return t.to(torch.long)
 
 
+def _looks_like_base64(value: str) -> bool:
+    stripped = "".join(value.split())
+    return len(stripped) >= 16 and bool(_BASE64_RE.fullmatch(stripped))
+
+
+def _load_data_uri(src: str, io: AudioMediaIO) -> tuple[np.ndarray, int]:
+    url_spec = urlparse(src)
+    path = url_spec.path or ""
+    if "," not in path:
+        raise ValueError(f"Invalid data URL format: {src[:64]!r}")
+    spec, data = path.split(",", 1)
+    media_type = spec.split(";")[0].lstrip("/") or "audio/wav"
+    audio, sr = io.load_base64(media_type, data)
+    return np.asarray(audio, dtype=np.float32), int(sr)
+
+
 def load_audio_to_24k(reference_audio: Any) -> tuple[np.ndarray, int]:
     """Load ``inputs["reference_audio"]`` as 24 kHz mono float32.
 
-    Accepts local path, HTTP/HTTPS URL, or ``{audio_path|path|bytes|base64|data}`` dict.
+    Accepts local path, HTTP/HTTPS URL, ``data:audio/...;base64,...`` data URI,
+    raw base64 string, or ``{audio_path|path|bytes|base64|data}`` dict.
     """
     io = AudioMediaIO(target_sr=HiggsAudioCodec.SAMPLE_RATE)
 
     def _load_path_or_url(src: str | Path) -> tuple[np.ndarray, int]:
-        if isinstance(src, str) and _is_url(src):
+        if isinstance(src, Path):
+            src = str(src)
+        parsed = urlparse(src)
+        if parsed.scheme in ("http", "https"):
             response = global_http_connection.get_sync_client().get(src)
             response.raise_for_status()
             audio, sr = io.load_bytes(response.content)
-        else:
-            audio, sr = io.load_file(Path(src))
+            return np.asarray(audio, dtype=np.float32), int(sr)
+        if parsed.scheme == "data":
+            return _load_data_uri(src, io)
+        path = Path(src)
+        if path.is_file():
+            audio, sr = io.load_file(path)
+            return np.asarray(audio, dtype=np.float32), int(sr)
+        if _looks_like_base64(src):
+            audio, sr = io.load_base64("audio/wav", "".join(src.split()))
+            return np.asarray(audio, dtype=np.float32), int(sr)
+        audio, sr = io.load_file(path)
         return np.asarray(audio, dtype=np.float32), int(sr)
 
     if isinstance(reference_audio, (str, Path)):
         return _load_path_or_url(reference_audio)
 
+    if "bytes" in reference_audio:
+        audio, sr = io.load_bytes(reference_audio["bytes"])
+        return np.asarray(audio, dtype=np.float32), int(sr)
+    if "base64" in reference_audio or "data" in reference_audio:
+        media_type = reference_audio.get("media_type", "audio/wav")
+        data = reference_audio.get("base64") or reference_audio["data"]
+        audio, sr = io.load_base64(media_type, data)
+        return np.asarray(audio, dtype=np.float32), int(sr)
     if "audio_path" in reference_audio or "path" in reference_audio:
         return _load_path_or_url(
             reference_audio.get("audio_path") or reference_audio["path"]
         )
-    if "bytes" in reference_audio:
-        audio, sr = io.load_bytes(reference_audio["bytes"])
-        return np.asarray(audio, dtype=np.float32), int(sr)
-    media_type = reference_audio.get("media_type", "audio/wav")
-    data = reference_audio.get("base64") or reference_audio["data"]
-    audio, sr = io.load_base64(media_type, data)
-    return np.asarray(audio, dtype=np.float32), int(sr)
+    raise ValueError(
+        "reference_audio must provide audio_path, path, bytes, base64, or data"
+    )
 
 
 __all__ = [
