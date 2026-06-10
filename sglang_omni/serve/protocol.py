@@ -165,6 +165,8 @@ class SpeechReference(BaseModel):
 
     audio_path: str | None = None
     text: str | None = None
+    base64: str | None = None  # raw base64-encoded audio bytes
+    media_type: str | None = None  # decode hint when using base64 (default: audio/wav)
     vq_codes: list[list[int]] | list[int] | None = None
 
 
@@ -192,7 +194,7 @@ class CreateSpeechRequest(BaseModel):
     instructions: str | None = None  # style/emotion instructions
 
     # Voice cloning parameters
-    ref_audio: str | None = None  # path or URL to reference audio
+    ref_audio: str | None = None  # path, URL, data URI, or raw base64 reference audio
     ref_text: str | None = None  # transcript of reference audio
     references: list[SpeechReference] | None = None  # S2-Pro-style refs
     token_count: int | None = None  # MOSS-TTS duration token target
